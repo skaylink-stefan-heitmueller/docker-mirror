@@ -1,9 +1,9 @@
-FROM golang:1.15-alpine
+FROM golang:1.27-alpine
 # Adding ca-certificates for external communication and git for dependency installation
 RUN apk add --no-cache ca-certificates git
 WORKDIR /go/src/github.com/seatgeek/docker-mirror/
 COPY . /go/src/github.com/seatgeek/docker-mirror/
-RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o build/docker-mirror  .
+RUN CGO_ENABLED=0 GOOS=linux go build -o build/docker-mirror .
 
 FROM alpine:latest
 RUN apk add --no-cache ca-certificates

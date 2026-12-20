@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -12,8 +13,13 @@ import (
 	"strings"
 	"time"
 
-	docker "github.com/fsouza/go-dockerclient"
-	"github.com/google/go-github/github"
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
+	"github.com/google/go-github/v93/github"
 	"github.com/ryanuber/go-glob"
 	log "github.com/sirupsen/logrus"
 )
@@ -59,34 +65,42 @@ type RepositoryTag struct {
 	LastModified time.Time `json:"last_modified"`
 }
 
-// logWriter is a io.Writer compatible wrapper, piping the output
-// to a specific logrus entry
-type logWriter struct {
-	logger *log.Entry
-}
-
-func (l logWriter) Write(p []byte) (n int, err error) {
-	l.logger.Debug(strings.Trim(string(p), "\n"))
-	return len(p), nil
-}
-
-type DockerClient interface {
-	Info() (*docker.DockerInfo, error)
-	TagImage(string, docker.TagImageOptions) error
-	PullImage(docker.PullImageOptions, docker.AuthConfiguration) error
-	PushImage(docker.PushImageOptions, docker.AuthConfiguration) error
-	RemoveImage(string) error
-}
-
 type mirror struct {
-	dockerClient *DockerClient   // docker client used to pull, tag and push images
-	ecrManager   ecrManager      // ECR manager, used to ensure the ECR repository exist
-	log          *log.Entry      // logrus logger with the relevant custom fields
-	repo         Repository      // repository the mirror
-	remoteTags   []RepositoryTag // list of remote repository tags (post filtering)
+	ecrManager ecrManager      // ECR manager, used to ensure the ECR repository exist
+	log        *log.Entry      // logrus logger with the relevant custom fields
+	repo       Repository      // repository the mirror
+	remoteTags []RepositoryTag // list of remote repository tags (post filtering)
+	platforms  []v1.Platform   // platforms to copy from image indexes, empty means all
 }
 
 const defaultSleepDuration time.Duration = 60 * time.Second
+
+const (
+	// defaultCopyTimeout is the deadline for copying a single tag, unless `copy_timeout` is configured
+	defaultCopyTimeout = 30 * time.Minute
+	// registryResponseHeaderTimeout bounds how long to wait for a registry to send response headers
+	registryResponseHeaderTimeout = 60 * time.Second
+	registryUserAgent             = "docker-mirror"
+)
+
+// registryTransport is shared by the source and target registry clients
+var registryTransport = newRegistryTransport()
+
+// newRegistryTransport clones remote.DefaultTransport (which uses ProxyFromEnvironment)
+// and adds a response header timeout, so a stalled registry can't hang a copy forever
+func newRegistryTransport() *http.Transport {
+	t := remote.DefaultTransport.(*http.Transport).Clone()
+	t.ResponseHeaderTimeout = registryResponseHeaderTimeout
+	return t
+}
+
+// copyTimeout returns the configured per-tag copy deadline, or the default
+func copyTimeout() time.Duration {
+	if config.CopyTimeout != nil {
+		return time.Duration(*config.CopyTimeout)
+	}
+	return defaultCopyTimeout
+}
 
 func (m *mirror) setup(repo Repository) (err error) {
 	m.log = log.WithField("full_repo", repo.Name)
@@ -96,6 +110,12 @@ func (m *mirror) setup(repo Repository) (err error) {
 		chunk := strings.SplitN(repo.Name, ":", 2)
 		m.repo.Name = chunk[0]
 		m.repo.MatchTags = []string{chunk[1]}
+	}
+
+	// platform filter, already validated at startup
+	m.platforms, err = parsePlatforms(repositoryPlatforms(repo))
+	if err != nil {
+		return err
 	}
 
 	// fetch remote tags
@@ -112,10 +132,10 @@ func (m *mirror) setup(repo Repository) (err error) {
 }
 
 // filter tags by
-//  - by matching tag name (with glob support)
-//  - by exluding tag name (with glob support)
-//  - by tag age
-//  - by max number of tags to process
+//   - by matching tag name (with glob support)
+//   - by exluding tag name (with glob support)
+//   - by tag age
+//   - by max number of tags to process
 func (m *mirror) filterTags() {
 	now := time.Now()
 	res := make([]RepositoryTag, 0)
@@ -185,124 +205,331 @@ func (m *mirror) targetRepositoryName() string {
 	return fmt.Sprintf("%s%s", config.Target.Prefix, m.repo.Name)
 }
 
-// pull the image from remote repository to local docker agent
-func (m *mirror) pullImage(tag string) error {
-	m.log.Info("Starting docker pull")
-	defer m.timeTrack(time.Now(), "Completed docker pull")
-
-	pullOptions := docker.PullImageOptions{
-		Tag:               tag,
-		InactivityTimeout: 1 * time.Minute,
-		OutputStream:      &logWriter{logger: m.log.WithField("docker_action", "pull")},
-	}
-	authConfig := docker.AuthConfiguration{}
-
-	switch m.repo.Host {
-	case dockerHub:
-		pullOptions.Repository = m.repo.Name
-
-		if os.Getenv("DOCKERHUB_USER") != "" && os.Getenv("DOCKERHUB_PASSWORD") != "" {
-			m.log.Info("Using docker hub credentials from environment")
-			authConfig.Username = os.Getenv("DOCKERHUB_USER")
-			authConfig.Password = os.Getenv("DOCKERHUB_PASSWORD")
-		}
-
-		if m.repo.PrivateRegistry != "" {
-			pullOptions.Repository = m.repo.PrivateRegistry + "/" + m.repo.Name
-			return (*m.dockerClient).PullImage(pullOptions, authConfig)
-		}
-	case quay:
-		pullOptions.Repository = quay + "/" + m.repo.Name
-	case gcr:
-		pullOptions.Repository = gcr + "/" + m.repo.Name
-	case k8s:
-		pullOptions.Repository = k8s + "/" + m.repo.Name
-	}
-
-	return (*m.dockerClient).PullImage(pullOptions, authConfig)
-}
-
-// (re)tag the (local) docker image with the target repository name
-func (m *mirror) tagImage(tag string) error {
-	m.log.Info("Starting docker tag")
-	defer m.timeTrack(time.Now(), "Completed docker tag")
-
-	tagOptions := docker.TagImageOptions{
-		Repo:  fmt.Sprintf("%s/%s", config.Target.Registry, m.targetRepositoryName()),
-		Tag:   tag,
-		Force: true,
-	}
-
-	switch m.repo.Host {
-	case dockerHub:
-		return (*m.dockerClient).TagImage(fmt.Sprintf("%s:%s", m.repo.Name, tag), tagOptions)
-	case quay:
-		return (*m.dockerClient).TagImage(fmt.Sprintf("%s/%s:%s", quay, m.repo.Name, tag), tagOptions)
-	case gcr:
-		return (*m.dockerClient).TagImage(fmt.Sprintf("%s/%s:%s", gcr, m.repo.Name, tag), tagOptions)
-	case k8s:
-		return (*m.dockerClient).TagImage(fmt.Sprintf("%s/%s:%s", k8s, m.repo.Name, tag), tagOptions)
-	}
-
-	return nil
-}
-
-// push the local (re)tagged image to the target docker registry
-func (m *mirror) pushImage(tag string) error {
-	m.log.Info("Starting docker push")
-	defer m.timeTrack(time.Now(), "Completed docker push")
-
-	pushOptions := docker.PushImageOptions{
-		Name:              fmt.Sprintf("%s/%s", config.Target.Registry, m.targetRepositoryName()),
-		Registry:          config.Target.Registry,
-		Tag:               tag,
-		OutputStream:      &logWriter{logger: m.log.WithField("docker_action", "push")},
-		InactivityTimeout: 1 * time.Minute,
-	}
-
-	var (
-		creds *docker.AuthConfiguration
-		err   error
-	)
-
-	if !isPrivateECR {
-		creds, err = getDockerCredentials(ecrPublicRegistryPrefix)
-	} else {
-		creds, err = getDockerCredentials(config.Target.Registry)
-	}
-	if err != nil {
-		return err
-	}
-
-	return (*m.dockerClient).PushImage(pushOptions, *creds)
-}
-
-func (m *mirror) deleteImage(tag string) error {
+// return the full source image reference (registry/repository:tag) for the given tag
+func (m *mirror) sourceReference(tag string) string {
 	var repository string
+
 	switch m.repo.Host {
 	case dockerHub:
-		repository = fmt.Sprintf("%s:%s", m.repo.Name, tag)
+		repository = m.repo.Name
+		if m.repo.PrivateRegistry != "" {
+			repository = m.repo.PrivateRegistry + "/" + m.repo.Name
+		}
 	case quay:
-		repository = fmt.Sprintf("%s/%s:%s", quay, m.repo.Name, tag)
+		repository = quay + "/" + m.repo.Name
 	case gcr:
-		repository = fmt.Sprintf("%s/%s:%s", gcr, m.repo.Name, tag)
+		repository = gcr + "/" + m.repo.Name
 	case k8s:
-		repository = fmt.Sprintf("%s/%s:%s", k8s, m.repo.Name, tag)
-	}
-	m.log.Info("Cleaning images: " + repository)
-	err := (*m.dockerClient).RemoveImage(repository)
-	if err != nil {
-		return err
+		repository = k8s + "/" + m.repo.Name
 	}
 
-	target := fmt.Sprintf("%s/%s:%s", config.Target.Registry, m.targetRepositoryName(), tag)
-	m.log.Info("Cleaning images: " + target)
-	err = (*m.dockerClient).RemoveImage(target)
-	if err != nil {
-		return err
+	return fmt.Sprintf("%s:%s", repository, tag)
+}
+
+// return the full target image reference (registry/repository:tag) for the given tag
+func (m *mirror) targetReference(tag string) string {
+	return fmt.Sprintf("%s/%s:%s", config.Target.Registry, m.targetRepositoryName(), tag)
+}
+
+// remote options used to authenticate against the source registry
+func (m *mirror) sourceRemoteOptions() []remote.Option {
+	opts := []remote.Option{
+		remote.WithTransport(registryTransport),
+		remote.WithUserAgent(registryUserAgent),
 	}
 
-	return nil
+	if m.repo.Host == dockerHub && os.Getenv("DOCKERHUB_USER") != "" && os.Getenv("DOCKERHUB_PASSWORD") != "" {
+		m.log.Info("Using docker hub credentials from environment")
+		return append(opts, remote.WithAuth(&authn.Basic{
+			Username: os.Getenv("DOCKERHUB_USER"),
+			Password: os.Getenv("DOCKERHUB_PASSWORD"),
+		}))
+	}
+
+	// falls back to anonymous access when no credentials are configured
+	return append(opts, remote.WithAuthFromKeychain(authn.DefaultKeychain))
+}
+
+// remote options used to authenticate against the target registry,
+// using the credentials from `docker login` (~/.docker/config.json and credential helpers)
+func targetRemoteOptions() []remote.Option {
+	return []remote.Option{
+		remote.WithTransport(registryTransport),
+		remote.WithUserAgent(registryUserAgent),
+		remote.WithAuthFromKeychain(authn.DefaultKeychain),
+	}
+}
+
+// annotations Docker BuildKit sets on attestation manifests inside an image index
+const (
+	dockerReferenceTypeAnnotation   = "vnd.docker.reference.type"
+	dockerReferenceDigestAnnotation = "vnd.docker.reference.digest"
+	dockerAttestationManifest       = "attestation-manifest"
+)
+
+// repositoryPlatforms returns the platform specs for the repository,
+// falling back to the top-level `platforms` config when the repository doesn't set them.
+// yaml decodes an unset key as nil and `platforms: []` as an empty, non-nil slice,
+// so a repository with `platforms: []` copies all platforms, whatever the top-level value.
+func repositoryPlatforms(repo Repository) []string {
+	if repo.Platforms != nil {
+		return repo.Platforms
+	}
+	return config.Platforms
+}
+
+// parsePlatforms parses platform specs such as "linux/amd64" or "linux/arm64/v8".
+// Each spec needs at least an OS and an architecture.
+func parsePlatforms(specs []string) ([]v1.Platform, error) {
+	platforms := make([]v1.Platform, 0, len(specs))
+	for _, spec := range specs {
+		p, err := v1.ParsePlatform(spec)
+		if err != nil {
+			return nil, fmt.Errorf("invalid platform %q: %w", spec, err)
+		}
+		if p.OS == "" || p.Architecture == "" {
+			return nil, fmt.Errorf("invalid platform %q: expected os/arch[/variant][:osversion]", spec)
+		}
+		platforms = append(platforms, *p)
+	}
+	return platforms, nil
+}
+
+// normalizePlatform returns a copy of p with "arm64" without a variant set to
+// variant "v8", the way containerd normalizes it
+func normalizePlatform(p v1.Platform) v1.Platform {
+	if p.Architecture == "arm64" && p.Variant == "" {
+		p.Variant = "v8"
+	}
+	return p
+}
+
+// platformMatches reports whether have satisfies any of the wanted specs.
+// Fields missing from a spec are not compared, so "linux/arm" matches
+// "linux/arm/v7", while "linux/arm/v7" only matches that exact variant.
+// An index entry of "arm64" without a variant is treated as "arm64/v8", so
+// "linux/arm64/v8" matches it, while "linux/arm64" matches any arm64 variant.
+// have is normalized as a copy and not modified.
+func platformMatches(have v1.Platform, want []v1.Platform) bool {
+	have = normalizePlatform(have)
+	for _, spec := range want {
+		if have.Satisfies(spec) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAttestation(desc v1.Descriptor) bool {
+	return desc.Annotations[dockerReferenceTypeAnnotation] == dockerAttestationManifest
+}
+
+// filterIndex returns idx with only the manifests matching one of the platforms.
+// Attestation manifests are kept when the manifest they describe is kept. Nested
+// indexes and manifests without a platform are kept unchanged, but don't count as
+// a match: when no manifest matches, an error is returned. When every manifest is
+// kept, idx is returned as is, so the digest stays the same as the source.
+// The media type and subject of idx are preserved.
+func filterIndex(logger *log.Entry, idx v1.ImageIndex, platforms []v1.Platform) (v1.ImageIndex, error) {
+	im, err := idx.IndexManifest()
+	if err != nil {
+		return nil, err
+	}
+
+	keptDigests := map[v1.Hash]bool{}
+	matched, nested := 0, 0
+	var noPlatform []v1.Hash
+	var available []string
+	seen := map[string]bool{}
+
+	for _, desc := range im.Manifests {
+		switch {
+		case isAttestation(desc):
+			continue
+		case desc.MediaType.IsIndex():
+			nested++
+			keptDigests[desc.Digest] = true
+		case desc.Platform == nil:
+			noPlatform = append(noPlatform, desc.Digest)
+			keptDigests[desc.Digest] = true
+		default:
+			if s := desc.Platform.String(); !seen[s] {
+				seen[s] = true
+				available = append(available, s)
+			}
+			if platformMatches(*desc.Platform, platforms) {
+				matched++
+				keptDigests[desc.Digest] = true
+			}
+		}
+	}
+
+	if matched == 0 {
+		if nested > 0 {
+			available = append(available, fmt.Sprintf("%d nested index(es)", nested))
+		}
+		if len(noPlatform) > 0 {
+			available = append(available, fmt.Sprintf("%d manifest(s) without platform", len(noPlatform)))
+		}
+		return nil, fmt.Errorf("no manifest matches platforms [%s], available: [%s]",
+			platformsString(platforms), strings.Join(available, ", "))
+	}
+
+	for _, d := range noPlatform {
+		logger.Warnf("Keeping manifest %s, it has no platform to match against the platform filter", d)
+	}
+
+	keep := func(desc v1.Descriptor) bool {
+		switch {
+		case isAttestation(desc):
+			ref, err := v1.NewHash(desc.Annotations[dockerReferenceDigestAnnotation])
+			return err == nil && keptDigests[ref]
+		case desc.MediaType.IsIndex(), desc.Platform == nil:
+			return true
+		default:
+			return platformMatches(*desc.Platform, platforms)
+		}
+	}
+
+	removed := 0
+	for _, desc := range im.Manifests {
+		if !keep(desc) {
+			removed++
+		}
+	}
+	if removed == 0 {
+		return idx, nil
+	}
+
+	// mutate keeps the base index media type, both for MediaType() and the
+	// mediaType field in the manifest, so OCI stays OCI and Docker stays Docker
+	filtered := mutate.RemoveManifests(idx, func(desc v1.Descriptor) bool { return !keep(desc) })
+
+	// RemoveManifests drops the subject of the source index, so set it again.
+	// mutate.Subject wraps the index without changing its media type.
+	if im.Subject != nil {
+		withSubject, ok := mutate.Subject(filtered, *im.Subject).(v1.ImageIndex)
+		if !ok {
+			return nil, fmt.Errorf("failed to set the subject on the filtered index")
+		}
+		filtered = withSubject
+	}
+	return filtered, nil
+}
+
+func platformsString(platforms []v1.Platform) string {
+	s := make([]string, len(platforms))
+	for i, p := range platforms {
+		s[i] = p.String()
+	}
+	return strings.Join(s, ", ")
+}
+
+// isNotFound reports whether err is a registry "manifest or repository does not exist" error
+func isNotFound(err error) bool {
+	var terr *transport.Error
+	if !errors.As(err, &terr) {
+		return false
+	}
+	if terr.StatusCode == http.StatusNotFound {
+		return true
+	}
+	for _, d := range terr.Errors {
+		if d.Code == transport.ManifestUnknownErrorCode || d.Code == transport.NameUnknownErrorCode {
+			return true
+		}
+	}
+	return false
+}
+
+// copyResult is the outcome of copyImage
+type copyResult struct {
+	Skipped bool    // the target already had the manifest, nothing was written
+	Digest  v1.Hash // digest of the manifest at the target
+}
+
+// copyImage copies the image or image index at src to dst, registry to registry.
+//
+// Image indexes (multi-arch manifest lists) are copied with all platforms, or only
+// the given platforms when set. Single images are copied as they are, even when
+// platforms are set.
+//
+// When the target already has the manifest that would be written, the copy is
+// skipped. Without a platform filter this is decided with HEAD requests only,
+// which don't count against the Docker Hub pull limit.
+func copyImage(ctx context.Context, logger *log.Entry, src, dst string, platforms []v1.Platform, srcOpts, dstOpts []remote.Option) (copyResult, error) {
+	srcRef, err := name.ParseReference(src)
+	if err != nil {
+		return copyResult{}, fmt.Errorf("invalid source reference %q: %w", src, err)
+	}
+
+	dstRef, err := name.ParseReference(dst)
+	if err != nil {
+		return copyResult{}, fmt.Errorf("invalid target reference %q: %w", dst, err)
+	}
+
+	srcOptions := append([]remote.Option{remote.WithContext(ctx)}, srcOpts...)
+	dstOptions := append([]remote.Option{remote.WithContext(ctx)}, dstOpts...)
+
+	// digest currently at the target, if any
+	var targetDigest *v1.Hash
+	if desc, err := remote.Head(dstRef, dstOptions...); err == nil {
+		targetDigest = &desc.Digest
+	} else if !isNotFound(err) {
+		logger.Warnf("Target HEAD failed, copying without checking whether the target is up to date: %s", err)
+	}
+
+	upToDate := func(d v1.Hash) bool { return targetDigest != nil && *targetDigest == d }
+
+	// without a filter the target digest equals the source digest, so HEAD is enough
+	if len(platforms) == 0 && targetDigest != nil {
+		desc, err := remote.Head(srcRef, srcOptions...)
+		if err != nil {
+			logger.Debugf("Source HEAD failed, falling back to GET: %s", err)
+		} else if upToDate(desc.Digest) {
+			return copyResult{Skipped: true, Digest: desc.Digest}, nil
+		}
+	}
+
+	desc, err := remote.Get(srcRef, srcOptions...)
+	if err != nil {
+		return copyResult{}, fmt.Errorf("failed to get source %q: %w", src, err)
+	}
+
+	switch {
+	case desc.MediaType.IsIndex():
+		idx, err := desc.ImageIndex()
+		if err != nil {
+			return copyResult{}, fmt.Errorf("failed to read source index %q: %w", src, err)
+		}
+		if len(platforms) > 0 {
+			if idx, err = filterIndex(logger, idx, platforms); err != nil {
+				return copyResult{}, fmt.Errorf("failed to filter source index %q: %w", src, err)
+			}
+		}
+		digest, err := idx.Digest()
+		if err != nil {
+			return copyResult{}, fmt.Errorf("failed to compute index digest for %q: %w", src, err)
+		}
+		if upToDate(digest) {
+			return copyResult{Skipped: true, Digest: digest}, nil
+		}
+		return copyResult{Digest: digest}, remote.WriteIndex(dstRef, idx, dstOptions...)
+	case desc.MediaType.IsImage():
+		if len(platforms) > 0 {
+			logger.Debugf("Source is a single image, copying it as is despite the platform filter")
+		}
+		if upToDate(desc.Digest) {
+			return copyResult{Skipped: true, Digest: desc.Digest}, nil
+		}
+		img, err := desc.Image()
+		if err != nil {
+			return copyResult{}, fmt.Errorf("failed to read source image %q: %w", src, err)
+		}
+		return copyResult{Digest: desc.Digest}, remote.Write(dstRef, img, dstOptions...)
+	default:
+		return copyResult{}, fmt.Errorf("unsupported media type %q for %q", desc.MediaType, src)
+	}
 }
 
 func (m *mirror) work() {
@@ -313,36 +540,35 @@ func (m *mirror) work() {
 		return
 	}
 
+	timeout := copyTimeout()
+
 	for _, tag := range m.remoteTags {
-		m.log = m.log.WithField("tag", tag.Name)
-		m.log.Info("Start mirror tag")
+		tagLog := m.log.WithField("tag", tag.Name)
+		tagLog.Info("Start mirror tag")
 
-		if err := m.pullImage(tag.Name); err != nil {
-			m.log.Errorf("Failed to pull docker image: %s", err)
+		src := m.sourceReference(tag.Name)
+		dst := m.targetReference(tag.Name)
+
+		tagLog.Infof("Starting copy of %s to %s", src, dst)
+		start := time.Now()
+
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		res, err := copyImage(ctx, tagLog, src, dst, m.platforms, m.sourceRemoteOptions(), targetRemoteOptions())
+		cancel()
+		if err != nil {
+			tagLog.Errorf("Failed to copy image: %s", err)
 			continue
 		}
 
-		if err := m.tagImage(tag.Name); err != nil {
-			m.log.Errorf("Failed to (re)tag docker image: %s", err)
+		if res.Skipped {
+			tagLog.Infof("Target already up to date (digest %s), skipping", res.Digest)
 			continue
 		}
 
-		if err := m.pushImage(tag.Name); err != nil {
-			m.log.Errorf("Failed to push (re)tagged image: %s", err)
-			continue
-		}
-
-		if config.Cleanup == true {
-			if err := m.deleteImage(tag.Name); err != nil {
-				m.log.Errorf("Failed to clean image: %s", err)
-				continue
-			}
-		}
-
-		m.log.Info("Successfully pushed (re)tagged image")
+		tagLog.Infof("Completed copy in %s", time.Since(start))
+		tagLog.Info("Successfully mirrored image")
 	}
 
-	m.log.WithField("tag", "")
 	m.log.Info("Repository mirror completed")
 }
 
@@ -350,7 +576,11 @@ func (m *mirror) work() {
 // read out the image tag and when it was updated, and sort by the updated time if applicable
 func (m *mirror) getRemoteTags() ([]RepositoryTag, error) {
 	if m.repo.RemoteTagSource == "github" {
-		client := github.NewClient(nil)
+		client, err := github.NewClient(github.WithTimeout(30 * time.Second))
+		if err != nil {
+			return nil, err
+		}
+
 		limit, err := strconv.Atoi(m.repo.RemoteTagConfig["num_releases"])
 		if err != nil {
 			return nil, fmt.Errorf("Invalid/missing int value for remote_tag_config -> num_releases")
@@ -364,7 +594,7 @@ func (m *mirror) getRemoteTags() ([]RepositoryTag, error) {
 		var allTags []RepositoryTag
 		for _, tag := range remoteTags {
 			allTags = append(allTags, RepositoryTag{
-				Name: strings.TrimPrefix(*tag.Name, "v"),
+				Name: strings.TrimPrefix(tag.GetName(), "v"),
 			})
 		}
 
@@ -438,7 +668,7 @@ search:
 			res, err = httpClient.Do(req)
 
 			if err != nil {
-				m.log.Warningf(err.Error())
+				m.log.Warning(err.Error())
 				m.log.Warningf("Failed to get %s, retrying", url)
 				retries--
 			} else if res.StatusCode == 429 {
@@ -520,12 +750,6 @@ search:
 	}
 
 	return allTags, nil
-}
-
-// will help output how long time a function took to do its work
-func (m *mirror) timeTrack(start time.Time, name string) {
-	elapsed := time.Since(start)
-	m.log.Infof("%s in %s", name, elapsed)
 }
 
 func getSleepTime(rateLimitReset string, now time.Time) time.Duration {

@@ -4,7 +4,7 @@ import (
 	"context"
 
 	"github.com/aws/aws-sdk-go-v2/service/ecr"
-	"github.com/cenkalti/backoff"
+	"github.com/cenkalti/backoff/v7"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -64,7 +64,9 @@ func (e *ecrPrivateManager) buildCache(nextToken *string) error {
 
 	// keep paging as long as there is a token for the next page
 	if resp.NextToken != nil {
-		e.buildCache(resp.NextToken)
+		if err := e.buildCache(resp.NextToken); err != nil {
+			return err
+		}
 	}
 
 	// no next token means we hit the last page
@@ -75,8 +77,8 @@ func (e *ecrPrivateManager) buildCache(nextToken *string) error {
 	return nil
 }
 
-func (e *ecrPrivateManager) buildCacheBackoff() backoff.Operation {
-	return func() error {
-		return e.buildCache(nil)
+func (e *ecrPrivateManager) buildCacheBackoff() backoff.Operation[struct{}] {
+	return func() (struct{}, error) {
+		return struct{}{}, e.buildCache(nil)
 	}
 }

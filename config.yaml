@@ -3,6 +3,15 @@ target:
   registry: ACCOUNT_ID.dkr.REGION.amazonaws.com
   prefix: "hub/"
 
+# (optional) deadline for copying a single tag, defaults to 30m
+copy_timeout: 30m
+
+# (optional) platforms to copy from multi-architecture tags, defaults to all platforms.
+# Can also be set per repository, which overrides this default.
+# platforms:
+#   - linux/amd64
+#   - linux/arm64 # also matches linux/arm64/v8
+
 repositories:
   - private_registry: "private-registry-name"
     name: elasticsearch

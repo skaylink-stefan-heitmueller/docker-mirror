@@ -4,7 +4,7 @@ import (
 	"context"
 
 	"github.com/aws/aws-sdk-go-v2/service/ecrpublic"
-	"github.com/cenkalti/backoff"
+	"github.com/cenkalti/backoff/v7"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -77,8 +77,8 @@ func (e *ecrPublicManager) buildCache(nextToken *string) error {
 	return nil
 }
 
-func (e *ecrPublicManager) buildCacheBackoff() backoff.Operation {
-	return func() error {
-		return e.buildCache(nil)
+func (e *ecrPublicManager) buildCacheBackoff() backoff.Operation[struct{}] {
+	return func() (struct{}, error) {
+		return struct{}{}, e.buildCache(nil)
 	}
 }

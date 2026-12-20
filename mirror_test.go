@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	docker "github.com/fsouza/go-dockerclient"
+	log "github.com/sirupsen/logrus"
 )
 
 func TestGetSleepTime(t *testing.T) {
@@ -41,97 +41,72 @@ func TestGetSleepTime(t *testing.T) {
 
 }
 
-type ResponseContainer struct {
-	TagImageName               string
-	TagImageOptions            docker.TagImageOptions
-	PullImageOptions           docker.PullImageOptions
-	PullImageAuthConfiguration docker.AuthConfiguration
-	PushImageOptions           docker.PushImageOptions
-	PushImageAuthConfiguration docker.AuthConfiguration
-	RemoveImageName            string
+func TestSourceReference(t *testing.T) {
+	tests := []struct {
+		name string
+		repo Repository
+		want string
+	}{
+		{
+			name: "docker hub with PrivateRegistry creates the proper repo name",
+			repo: Repository{PrivateRegistry: "private-registry-name", Name: "elasticsearch", Host: dockerHub},
+			want: "private-registry-name/elasticsearch:latest",
+		},
+		{
+			name: "docker hub without PrivateRegistry uses the plain repo name",
+			repo: Repository{Name: "elasticsearch", Host: dockerHub},
+			want: "elasticsearch:latest",
+		},
+		{
+			name: "quay",
+			repo: Repository{Name: "coreos/etcd", Host: quay},
+			want: "quay.io/coreos/etcd:latest",
+		},
+		{
+			name: "gcr",
+			repo: Repository{Name: "kubebuilder/kube-rbac-proxy", Host: gcr},
+			want: "gcr.io/kubebuilder/kube-rbac-proxy:latest",
+		},
+		{
+			name: "k8s",
+			repo: Repository{Name: "pause", Host: k8s},
+			want: "k8s.gcr.io/pause:latest",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := mirror{repo: tt.repo, log: log.WithField("test", tt.name)}
+
+			if got := m.sourceReference("latest"); got != tt.want {
+				t.Errorf("Expected %q, got %q", tt.want, got)
+			}
+		})
+	}
 }
 
-type TestDockerClient struct {
-	ResponseContainer *ResponseContainer
-}
+func TestTargetReference(t *testing.T) {
+	oldConfig := config
+	defer func() { config = oldConfig }()
 
-func (t *TestDockerClient) Info() (*docker.DockerInfo, error) {
-	return &docker.DockerInfo{}, nil
-}
+	config = Config{Target: TargetConfig{Registry: "123456789012.dkr.ecr.us-east-1.amazonaws.com", Prefix: "hub/"}}
 
-func (t *TestDockerClient) TagImage(name string, opts docker.TagImageOptions) error {
-	t.ResponseContainer.TagImageName = name
-	t.ResponseContainer.TagImageOptions = opts
-	return nil
-}
+	t.Run("uses the global target prefix", func(t *testing.T) {
+		m := mirror{repo: Repository{Name: "elasticsearch", Host: dockerHub}, log: log.WithField("test", t.Name())}
 
-func (t *TestDockerClient) PullImage(opts docker.PullImageOptions, authConfig docker.AuthConfiguration) error {
-	t.ResponseContainer.PullImageOptions = opts
-	t.ResponseContainer.PullImageAuthConfiguration = authConfig
-	return nil
-}
-
-func (t *TestDockerClient) PushImage(opts docker.PushImageOptions, auth docker.AuthConfiguration) error {
-	t.ResponseContainer.PushImageOptions = opts
-	t.ResponseContainer.PushImageAuthConfiguration = auth
-	return nil
-}
-
-func (t *TestDockerClient) RemoveImage(name string) error {
-	t.ResponseContainer.RemoveImageName = name
-	return nil
-}
-
-func CreateTestDockerClient(responseContainer *ResponseContainer) *TestDockerClient {
-	return &TestDockerClient{ResponseContainer: responseContainer}
-}
-
-func TestPullImage(t *testing.T) {
-
-	t.Run("tests to ensure that PrivateRegistry creates the proper repo name", func(t *testing.T) {
-		responseContainer := &ResponseContainer{}
-		var client DockerClient
-		client = CreateTestDockerClient(responseContainer)
-		repo := Repository{
-			PrivateRegistry: "private-registry-name",
-			Name:            "elasticsearch",
-			Host:            "hub.docker.com",
-		}
-
-		m := mirror{
-			dockerClient: &client,
-		}
-
-		m.setup(repo)
-		m.pullImage("latest")
-
-		got := responseContainer.PullImageOptions.Repository
-		want := "private-registry-name/elasticsearch"
-
+		got := m.targetReference("7.10.1")
+		want := "123456789012.dkr.ecr.us-east-1.amazonaws.com/hub/elasticsearch:7.10.1"
 		if got != want {
 			t.Errorf("Expected %q, got %q", want, got)
 		}
 	})
 
-	t.Run("tests to ensure that without PrivateRegistry, a repo name is correct", func(t *testing.T) {
-		responseContainer := &ResponseContainer{}
-		var client DockerClient
-		client = CreateTestDockerClient(responseContainer)
-		repo := Repository{
-			Name: "elasticsearch",
-			Host: "hub.docker.com",
-		}
+	t.Run("repository target prefix overrides the global prefix", func(t *testing.T) {
+		prefix := "quay/"
+		m := mirror{repo: Repository{Name: "coreos/etcd", Host: quay, TargetPrefix: &prefix}, log: log.WithField("test", t.Name())}
 
-		m := mirror{
-			dockerClient: &client,
-		}
-
-		m.setup(repo)
-		m.pullImage("latest")
-
-		got := responseContainer.PullImageOptions.Repository
-		want := "elasticsearch"
-
+		got := m.targetReference("v3.5.0")
+		want := "123456789012.dkr.ecr.us-east-1.amazonaws.com/quay/coreos/etcd:v3.5.0"
 		if got != want {
 			t.Errorf("Expected %q, got %q", want, got)
 		}

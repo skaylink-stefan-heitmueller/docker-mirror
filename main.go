@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"io/ioutil"
 	"os"
 	"runtime"
 	"strconv"
@@ -14,8 +13,7 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ecr"
 	"github.com/aws/aws-sdk-go-v2/service/ecrpublic"
-	"github.com/cenkalti/backoff"
-	docker "github.com/fsouza/go-dockerclient"
+	"github.com/cenkalti/backoff/v7"
 	log "github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v2"
 )
@@ -25,10 +23,7 @@ const (
 	ecrPublicRegion         = "us-east-1"
 )
 
-var (
-	config       Config
-	isPrivateECR bool
-)
+var config Config
 
 // ecrManager is an interface which defines the methods ECR private or public managers should implement.
 type ecrManager interface {
@@ -36,13 +31,15 @@ type ecrManager interface {
 	ensure(name string) error
 	create(name string) error
 	buildCache(nextToken *string) error
-	buildCacheBackoff() backoff.Operation
+	buildCacheBackoff() backoff.Operation[struct{}]
 }
 
 // Config is the result of the parsed yaml file
 type Config struct {
-	Cleanup      bool         `yaml:"cleanup"`
+	Cleanup      bool         `yaml:"cleanup"` // deprecated: no effect, images are copied registry to registry
 	Workers      int          `yaml:"workers"`
+	CopyTimeout  *Duration    `yaml:"copy_timeout"` // optional deadline for copying a single tag, defaults to 30m
+	Platforms    []string     `yaml:"platforms"`    // optional default platform filter for image indexes, empty means all
 	Repositories []Repository `yaml:"repositories,flow"`
 	Target       TargetConfig `yaml:"target"`
 }
@@ -65,11 +62,20 @@ type Repository struct {
 	RemoteTagConfig map[string]string `yaml:"remote_tags_config"`
 	TargetPrefix    *string           `yaml:"target_prefix"`
 	Host            string            `yaml:"host"`
+	Platforms       []string          `yaml:"platforms"` // optional platform filter, overrides the top-level `platforms` when set; `[]` copies all platforms
 }
 
-func createDockerClient() (*docker.Client, error) {
-	client, err := docker.NewClientFromEnv()
-	return client, err
+// validatePlatforms checks the top-level and per-repository platform specs
+func validatePlatforms(cfg Config) error {
+	if _, err := parsePlatforms(cfg.Platforms); err != nil {
+		return fmt.Errorf("top-level `platforms`: %w", err)
+	}
+	for _, repo := range cfg.Repositories {
+		if _, err := parsePlatforms(repo.Platforms); err != nil {
+			return fmt.Errorf("repository %s `platforms`: %w", repo.Name, err)
+		}
+	}
+	return nil
 }
 
 func main() {
@@ -88,7 +94,7 @@ func main() {
 		configFile = f
 	}
 
-	content, err := ioutil.ReadFile(configFile)
+	content, err := os.ReadFile(configFile)
 	if err != nil {
 		log.Fatal(fmt.Sprintf("Could not read config file: %s", err))
 	}
@@ -101,7 +107,15 @@ func main() {
 		log.Fatal("Missing `target -> registry` yaml config")
 	}
 
-	isPrivateECR = !strings.HasPrefix(config.Target.Registry, ecrPublicRegistryPrefix)
+	if err := validatePlatforms(config); err != nil {
+		log.Fatalf("Invalid platform config: %s", err)
+	}
+
+	if config.Cleanup {
+		log.Warn("The `cleanup` config option is deprecated and has no effect: images are copied registry to registry and nothing is stored locally")
+	}
+
+	isPrivateECR := !strings.HasPrefix(config.Target.Registry, ecrPublicRegistryPrefix)
 
 	if config.Workers == 0 {
 		config.Workers = runtime.NumCPU()
@@ -117,25 +131,11 @@ func main() {
 		config.Workers = p
 	}
 
-	// init Docker client
-	log.Info("Creating Docker client")
-	var client DockerClient
-	client, err = createDockerClient()
-	if err != nil {
-		log.Fatalf("Could not create Docker client: %s", err.Error())
-	}
-
-	info, err := client.Info()
-	if err != nil {
-		log.Fatalf("Could not get Docker info: %s", err.Error())
-	}
-	log.Infof("Connected to Docker daemon: %s @ %s", info.Name, info.ServerVersion)
-
 	// init AWS client
 	log.Info("Creating AWS client")
 	cfg, err := awsconfig.LoadDefaultConfig(context.TODO())
 	if err != nil {
-		log.Fatalf("Unable to load AWS SDK config, " + err.Error())
+		log.Fatalf("Unable to load AWS SDK config, %s", err)
 	}
 
 	// pre-load ECR repositories
@@ -151,13 +151,16 @@ func main() {
 
 	backoffSettings := backoff.NewExponentialBackOff()
 	backoffSettings.InitialInterval = 1 * time.Second
-	backoffSettings.MaxElapsedTime = 10 * time.Second
 
 	notifyError := func(err error, d time.Duration) {
 		log.Errorf("%v (%s)", err, d.String())
 	}
 
-	if err = backoff.RetryNotify(ecrManager.buildCacheBackoff(), backoffSettings, notifyError); err != nil {
+	if _, err = backoff.Retry(context.Background(), ecrManager.buildCacheBackoff(),
+		backoff.WithBackOff(backoffSettings),
+		backoff.WithMaxElapsedTime(10*time.Second),
+		backoff.WithNotify(notifyError),
+	); err != nil {
 		log.Fatalf("Could not build ECR cache: %s", err)
 	}
 
@@ -166,7 +169,7 @@ func main() {
 
 	// start background workers
 	for i := 0; i < config.Workers; i++ {
-		go worker(&wg, workerCh, &client, ecrManager)
+		go worker(&wg, workerCh, ecrManager)
 	}
 
 	prefix := os.Getenv("PREFIX")
@@ -186,7 +189,7 @@ func main() {
 	log.Info("Done")
 }
 
-func worker(wg *sync.WaitGroup, workerCh chan Repository, dc *DockerClient, ecrm ecrManager) {
+func worker(wg *sync.WaitGroup, workerCh chan Repository, ecrm ecrManager) {
 	log.Debug("Starting worker")
 
 	for {
@@ -205,8 +208,7 @@ func worker(wg *sync.WaitGroup, workerCh chan Repository, dc *DockerClient, ecrm
 			}
 
 			m := mirror{
-				dockerClient: dc,
-				ecrManager:   ecrm,
+				ecrManager: ecrm,
 			}
 			if err := m.setup(repo); err != nil {
 				log.Errorf("Failed to setup mirror for repository %s: %s", repo.Name, err)

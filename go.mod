@@ -1,4 +1,4 @@
-module github.com/seatgeek/docker-mirror
+module github.com/skaylink-stefan-heitmueller/docker-mirror
 
 go 1.27
 
